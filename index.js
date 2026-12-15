@@ -48,11 +48,45 @@ app.get("/users", async (req, res) => {
   try {
     const result = await allUserCollection
       .find({}, { projection: { password: 0 } })
+      .sort({ _id: -1 }) // নতুন ইউজার সবার আগে আসবে
       .toArray();
     res.send(result);
   } catch (err) {
     console.error("Error fetching users:", err);
     res.status(500).send({ message: "Failed to fetch users" });
+  }
+});
+
+// --------------------------------- Update User Role ---------------------------------
+const ALLOWED_USER_ROLES = new Set(["student", "mentor", "admin"]);
+
+app.put("/users/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid user ID" });
+    }
+
+    const { role } = req.body ?? {};
+    if (!ALLOWED_USER_ROLES.has(role)) {
+      return res.status(400).send({ message: "Invalid role" });
+    }
+
+    const result = await allUserCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { role, updatedAt: new Date() } },
+      { returnDocument: "after", projection: { password: 0 } }
+    );
+
+    if (!result) {
+      return res.status(404).send({ message: "User not found" });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error updating user role:", err);
+    res.status(500).send({ message: "Failed to update user role" });
   }
 });
 
