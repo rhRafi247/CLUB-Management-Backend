@@ -38,6 +38,7 @@ const allUserCollection = db.collection("user");
 const courseApplication = db.collection("courseApplication");
 const completedCourseCollection = db.collection("completedCourse");
 const selectedStudent = db.collection("selectedStudent");
+const eventsCollection = db.collection("events");
 
 app.get("/", (req, res) => {
   res.send({ message: "API is running" });
@@ -48,7 +49,7 @@ app.get("/users", async (req, res) => {
   try {
     const result = await allUserCollection
       .find({}, { projection: { password: 0 } })
-      .sort({ _id: -1 }) // নতুন ইউজার সবার আগে আসবে
+      .sort({ _id: -1 }) 
       .toArray();
     res.send(result);
   } catch (err) {
@@ -328,6 +329,84 @@ app.post("/completed-courses", async (req, res) => {
   } catch (err) {
     console.error("Error adding completed course:", err);
     res.status(500).send({ message: "Failed to add completed course" });
+  }
+});
+
+// --------------------------------------Get Events Data--------------------------------------
+app.get("/events", async (req, res) => {
+  try {
+    const events = await eventsCollection.find().toArray();
+    res.send(events);
+  } catch (err) {
+    console.error("Error fetching events:", err);
+    res.status(500).send({ message: "Failed to fetch events" });
+  }
+});
+
+// --------------------------------------Add Event--------------------------------------
+app.post("/events", async (req, res) => {
+  try {
+    const data = req.body;
+    const result = await eventsCollection.insertOne(data);
+    res.status(201).send(result);
+  } catch (err) {
+    console.error("Error adding event:", err);
+    res.status(500).send({ message: "Failed to add event" });
+  }
+});
+
+// --------------------------------------Update Event by ID--------------------------------------
+app.put("/events/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid event ID" });
+    }
+
+    // Never allow the client to overwrite _id
+    const { _id, ...updates } = req.body;
+
+    const result = await eventsCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updates },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res.status(404).send({ message: "Event not found" });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error updating event:", err);
+    res.status(500).send({ message: "Failed to update event" });
+  }
+});
+
+// --------------------------------------Delete Event by ID--------------------------------------
+app.delete("/events/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid event ID" });
+    }
+
+    const query = { _id: new ObjectId(id) };
+    const result = await eventsCollection.deleteOne(query);
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Event not found" });
+    }
+
+    res.send({
+      deletedCount: result.deletedCount,
+      acknowledged: result.acknowledged,
+    });
+  } catch (err) {
+    console.error("Error deleting event:", err);
+    res.status(500).send({ message: "Failed to delete event" });
   }
 });
 
