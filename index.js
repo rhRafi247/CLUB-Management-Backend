@@ -39,6 +39,9 @@ const courseApplication = db.collection("courseApplication");
 const completedCourseCollection = db.collection("completedCourse");
 const selectedStudent = db.collection("selectedStudent");
 const eventsCollection = db.collection("events");
+const projectCollection = db.collection("projects");
+const galleryCollection = db.collection("gallery");
+const assignmentCollection = db.collection("assignments");
 
 app.get("/", (req, res) => {
   res.send({ message: "API is running" });
@@ -49,12 +52,177 @@ app.get("/users", async (req, res) => {
   try {
     const result = await allUserCollection
       .find({}, { projection: { password: 0 } })
-      .sort({ _id: -1 }) 
+      .sort({ _id: -1 })
       .toArray();
     res.send(result);
   } catch (err) {
     console.error("Error fetching users:", err);
     res.status(500).send({ message: "Failed to fetch users" });
+  }
+});
+
+
+// ----------------------------------------------Gallery API-----------------------------------
+app.get("/gallery", async (req, res) => {
+  try {
+    const gallery = await galleryCollection.find({}).sort({ _id: -1 }).toArray();
+    res.send(gallery);
+  } catch (err) {
+    console.error("Error fetching gallery:", err);
+    res.status(500).send({ message: "Failed to fetch gallery items" });
+  }
+});
+
+app.post("/gallery", async (req, res) => {
+  try {
+    const data = req.body;
+    if (!data || Object.keys(data).length === 0) {
+      return res.status(400).send({ message: "Gallery data is required" });
+    }
+    const result = await galleryCollection.insertOne({
+      ...data,
+      createdAt: new Date(),
+    });
+    res.status(201).send(result);
+  } catch (err) {
+    console.error("Error adding gallery item:", err);
+    res.status(500).send({ message: "Failed to add gallery item" });
+  }
+});
+
+app.put("/gallery/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid gallery ID" });
+    }
+
+    // Never allow the client to overwrite _id
+    const { _id, ...updates } = req.body ?? {};
+
+    const result = await galleryCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updates },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res.status(404).send({ message: "Gallery item not found" });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error updating gallery item:", err);
+    res.status(500).send({ message: "Failed to update gallery item" });
+  }
+});
+
+app.delete("/gallery/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid gallery ID" });
+    }
+
+    const result = await galleryCollection.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Gallery item not found" });
+    }
+
+    res.send({
+      deletedCount: result.deletedCount,
+      acknowledged: result.acknowledged,
+    });
+  } catch (err) {
+    console.error("Error deleting gallery item:", err);
+    res.status(500).send({ message: "Failed to delete gallery item" });
+  }
+});
+
+// -----------------------------------Projects API-----------------------------------
+app.get("/projects", async (req, res) => {
+  try {
+    const projects = await projectCollection.find({}).sort({ _id: -1 }).toArray();
+    res.send(projects);
+  } catch (err) {
+    console.error("Error fetching projects:", err);
+    res.status(500).send({ message: "Failed to fetch projects" });
+  }
+});
+
+app.post("/projects", async (req, res) => {
+  try {
+    const data = req.body;
+    if (!data || Object.keys(data).length === 0) {
+      return res.status(400).send({ message: "Project data is required" });
+    }
+    const result = await projectCollection.insertOne({
+      ...data,
+      createdAt: new Date(),
+    });
+    res.status(201).send(result);
+  } catch (err) {
+    console.error("Error adding project:", err);
+    res.status(500).send({ message: "Failed to add project" });
+  }
+});
+
+app.put("/projects/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid project ID" });
+    }
+
+    // Never allow the client to overwrite _id
+    const { _id, ...updates } = req.body ?? {};
+
+    const result = await projectCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updates },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res.status(404).send({ message: "Project not found" });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error updating project:", err);
+    res.status(500).send({ message: "Failed to update project" });
+  }
+});
+
+app.delete("/projects/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid project ID" });
+    }
+
+    const result = await projectCollection.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Project not found" });
+    }
+
+    res.send({
+      deletedCount: result.deletedCount,
+      acknowledged: result.acknowledged,
+    });
+  } catch (err) {
+    console.error("Error deleting project:", err);
+    res.status(500).send({ message: "Failed to delete project" });
   }
 });
 
@@ -125,10 +293,99 @@ app.get("/courses/:id", async (req, res) => {
   }
 });
 
+function extractCourseId(value) {
+  if (!value) return "";
+  if (typeof value === "object" && value.$oid) return String(value.$oid);
+  return String(value).trim();
+}
+
+async function adjustCourseSeats(courseId, delta) {
+  const id = extractCourseId(courseId);
+  if (!ObjectId.isValid(id)) return { found: false, seatsLeft: null };
+
+  const courseObjectId = new ObjectId(id);
+  const existingCourse = await courseCollection.findOne({ _id: courseObjectId });
+  if (!existingCourse) return { found: false, seatsLeft: null };
+
+  if (
+    existingCourse.seatsLeft === undefined ||
+    existingCourse.seatsLeft === null ||
+    existingCourse.seatsLeft === ""
+  ) {
+    return { found: true, seatsLeft: null };
+  }
+
+  const parsedSeats = Number(existingCourse.seatsLeft);
+  if (!Number.isFinite(parsedSeats)) {
+    return { found: true, seatsLeft: null };
+  }
+
+  if (delta < 0) {
+    if (typeof existingCourse.seatsLeft === "number") {
+      const updated = await courseCollection.findOneAndUpdate(
+        { _id: courseObjectId, seatsLeft: { $gte: Math.abs(delta) } },
+        { $inc: { seatsLeft: delta } },
+        { returnDocument: "after" }
+      );
+      if (!updated) {
+        return { found: true, outOfSeats: true, seatsLeft: 0 };
+      }
+      return { found: true, outOfSeats: false, seatsLeft: updated.seatsLeft };
+    }
+
+    if (parsedSeats + delta < 0) {
+      return { found: true, outOfSeats: true, seatsLeft: parsedSeats };
+    }
+
+    const nextSeats = Math.max(0, parsedSeats + delta);
+    const updated = await courseCollection.findOneAndUpdate(
+      { _id: courseObjectId },
+      { $set: { seatsLeft: nextSeats } },
+      { returnDocument: "after" }
+    );
+    return {
+      found: true,
+      outOfSeats: false,
+      seatsLeft: updated?.seatsLeft ?? nextSeats,
+    };
+  }
+
+  if (typeof existingCourse.seatsLeft === "number") {
+    const updated = await courseCollection.findOneAndUpdate(
+      { _id: courseObjectId },
+      { $inc: { seatsLeft: delta } },
+      { returnDocument: "after" }
+    );
+    return {
+      found: true,
+      outOfSeats: false,
+      seatsLeft: updated?.seatsLeft ?? parsedSeats + delta,
+    };
+  }
+
+  const nextSeats = Math.max(0, parsedSeats + delta);
+  const updated = await courseCollection.findOneAndUpdate(
+    { _id: courseObjectId },
+    { $set: { seatsLeft: nextSeats } },
+    { returnDocument: "after" }
+  );
+  return {
+    found: true,
+    outOfSeats: false,
+    seatsLeft: updated?.seatsLeft ?? nextSeats,
+  };
+}
+
 // --------------------------------- Add Course -----------------------------------
 app.post("/courses", async (req, res) => {
   try {
-    const data = req.body;
+    const data = { ...(req.body ?? {}) };
+    if (data.seatsLeft !== undefined && data.seatsLeft !== null && data.seatsLeft !== "") {
+      const parsedSeats = Number(data.seatsLeft);
+      if (Number.isFinite(parsedSeats)) {
+        data.seatsLeft = Math.max(0, parsedSeats);
+      }
+    }
     const result = await courseCollection.insertOne(data);
     res.status(201).send(result);
   } catch (err) {
@@ -147,7 +404,17 @@ app.put("/courses/:id", async (req, res) => {
     }
 
     // Never allow the client to overwrite _id
-    const { _id, ...updates } = req.body;
+    const { _id, ...updates } = req.body ?? {};
+    if (
+      updates.seatsLeft !== undefined &&
+      updates.seatsLeft !== null &&
+      updates.seatsLeft !== ""
+    ) {
+      const parsedSeats = Number(updates.seatsLeft);
+      if (Number.isFinite(parsedSeats)) {
+        updates.seatsLeft = Math.max(0, parsedSeats);
+      }
+    }
 
     const result = await courseCollection.findOneAndUpdate(
       { _id: new ObjectId(id) },
@@ -206,6 +473,22 @@ app.get("/course-application", async (req, res) => {
 app.post("/course-application", async (req, res) => {
   try {
     const data = req.body;
+    const courseId = extractCourseId(data?.courseId);
+
+    if (ObjectId.isValid(courseId)) {
+      const course = await courseCollection.findOne({ _id: new ObjectId(courseId) });
+      if (
+        course &&
+        course.seatsLeft !== undefined &&
+        course.seatsLeft !== null &&
+        course.seatsLeft !== "" &&
+        Number.isFinite(Number(course.seatsLeft)) &&
+        Number(course.seatsLeft) <= 0
+      ) {
+        return res.status(400).send({ message: "No seats left for this course" });
+      }
+    }
+
     const applicationDoc = {
       ...data,
       status: data?.status || "pending",
@@ -261,7 +544,29 @@ app.get("/selected-students", async (req, res) => {
   }
 });
 
+app.get("/selected-students/course/:courseId", async (req, res) => {
+  try {
+    const { courseId } = req.params;
+    const filters = [{ courseId }];
+    if (ObjectId.isValid(courseId)) {
+      filters.push({ courseId: new ObjectId(courseId) });
+    }
+
+    const students = await selectedStudent
+      .find(filters.length > 1 ? { $or: filters } : filters[0])
+      .sort({ selectedAt: -1 })
+      .toArray();
+
+    res.send(students);
+  } catch (err) {
+    console.error("Error fetching course enrolled students:", err);
+    res.status(500).send({ message: "Failed to fetch enrolled students" });
+  }
+});
+
 app.post("/selected-students", async (req, res) => {
+  let seatDecrementedForCourseId = null;
+
   try {
     const data = req.body;
 
@@ -270,6 +575,21 @@ app.post("/selected-students", async (req, res) => {
     }
 
     const { _id, ...studentData } = data;
+    const courseId = extractCourseId(studentData.courseId);
+
+    let seatUpdate = { found: false, outOfSeats: false, seatsLeft: null };
+    if (courseId) {
+      seatUpdate = await adjustCourseSeats(courseId, -1);
+      if (seatUpdate.outOfSeats) {
+        return res
+          .status(400)
+          .send({ message: "No seats left for this course" });
+      }
+      if (seatUpdate.found && seatUpdate.seatsLeft !== null) {
+        seatDecrementedForCourseId = courseId;
+      }
+    }
+
     const approvedDoc = {
       ...studentData,
       originalApplicationId: studentData.originalApplicationId || _id || null,
@@ -282,10 +602,47 @@ app.post("/selected-students", async (req, res) => {
     res.status(201).send({
       insertedId: result.insertedId,
       acknowledged: result.acknowledged,
+      seatsLeft: seatUpdate.seatsLeft,
     });
   } catch (err) {
+    if (seatDecrementedForCourseId) {
+      try {
+        await adjustCourseSeats(seatDecrementedForCourseId, 1);
+      } catch (rollbackErr) {
+        console.error("Failed to rollback course seat count:", rollbackErr);
+      }
+    }
     console.error("Error saving selected student:", err);
     res.status(500).send({ message: "Failed to save selected student" });
+  }
+});
+
+app.delete("/selected-students/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid selected student ID" });
+    }
+
+    const deletedStudent = await selectedStudent.findOneAndDelete({
+      _id: new ObjectId(id),
+    });
+
+    if (!deletedStudent) {
+      return res.status(404).send({ message: "Enrolled student not found" });
+    }
+
+    const seatUpdate = await adjustCourseSeats(deletedStudent.courseId, 1);
+
+    res.send({
+      deletedCount: 1,
+      acknowledged: true,
+      seatsLeft: seatUpdate.seatsLeft,
+    });
+  } catch (err) {
+    console.error("Error deleting selected student:", err);
+    res.status(500).send({ message: "Failed to remove enrolled student" });
   }
 });
 
@@ -407,6 +764,107 @@ app.delete("/events/:id", async (req, res) => {
   } catch (err) {
     console.error("Error deleting event:", err);
     res.status(500).send({ message: "Failed to delete event" });
+  }
+});
+
+// -----------------------------------Assignments API-----------------------------------
+app.get("/assignments", async (req, res) => {
+  try {
+    const { courseId, studentId, email, status, type } = req.query ?? {};
+    const filter = {};
+
+    if (courseId) filter.courseId = String(courseId);
+    if (studentId) filter.studentId = String(studentId);
+    if (email) filter.email = String(email).trim().toLowerCase();
+    if (status) filter.status = String(status);
+    if (type) filter.type = String(type);
+
+    const assignments = await assignmentCollection
+      .find(filter)
+      .sort({ _id: -1 })
+      .toArray();
+    res.send(assignments);
+  } catch (err) {
+    console.error("Error fetching assignments:", err);
+    res.status(500).send({ message: "Failed to fetch assignments" });
+  }
+});
+
+app.post("/assignments", async (req, res) => {
+  try {
+    const data = req.body;
+    if (!data || Object.keys(data).length === 0) {
+      return res.status(400).send({ message: "Assignment data is required" });
+    }
+
+    const assignmentDoc = {
+      ...data,
+      ...(data.email ? { email: String(data.email).trim().toLowerCase() } : {}),
+      status: data.status || "pending",
+      createdAt: new Date(),
+    };
+
+    const result = await assignmentCollection.insertOne(assignmentDoc);
+    res.status(201).send(result);
+  } catch (err) {
+    console.error("Error adding assignment:", err);
+    res.status(500).send({ message: "Failed to add assignment" });
+  }
+});
+
+app.put("/assignments/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid assignment ID" });
+    }
+
+    const { _id, ...updates } = req.body ?? {};
+    if (updates.email) {
+      updates.email = String(updates.email).trim().toLowerCase();
+    }
+
+    const result = await assignmentCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { ...updates, updatedAt: new Date() } },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res.status(404).send({ message: "Assignment not found" });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error updating assignment:", err);
+    res.status(500).send({ message: "Failed to update assignment" });
+  }
+});
+
+app.delete("/assignments/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid assignment ID" });
+    }
+
+    const result = await assignmentCollection.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Assignment not found" });
+    }
+
+    res.send({
+      deletedCount: result.deletedCount,
+      acknowledged: result.acknowledged,
+    });
+  } catch (err) {
+    console.error("Error deleting assignment:", err);
+    res.status(500).send({ message: "Failed to delete assignment" });
   }
 });
 
