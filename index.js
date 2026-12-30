@@ -1,19 +1,49 @@
 import express from "express";
 import cors from "cors";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { MongoClient, ObjectId } from "mongodb";
 import "dotenv/config";
 
 const port = process.env.PORT || 5000;
 const app = express();
 
-app.use(cors());
+const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (
+        !origin ||
+        allowedOrigins.includes(origin) ||
+        origin.startsWith("http://localhost:") ||
+        origin.startsWith("http://127.0.0.1:")
+      ) {
+        return callback(null, true);
+      }
+      return callback(new Error("Not allowed by CORS"));
+    },
+    credentials: true,
+  })
+);
+
 app.use(express.json({ limit: "5mb" }));
 
 const dbUser = process.env.DB_USER;
 const dbPass = process.env.DB_PASS;
+const jwtSecret = process.env.JWT_SECRET || process.env.BETTER_AUTH_SECRET;
+const JWT_COOKIE_NAME = "ict_jwt_token";
 
 if (!dbUser || !dbPass) {
   throw new Error("DB_USER or DB_PASS is missing in environment variables");
+}
+
+if (!jwtSecret) {
+  throw new Error(
+    "JWT_SECRET (matching BETTER_AUTH_SECRET in client/.env) is missing in environment variables"
+  );
 }
 
 const uri = `mongodb://${dbUser}:${dbPass}@ac-smszafa-shard-00-00.otfxitj.mongodb.net:27017,ac-smszafa-shard-00-01.otfxitj.mongodb.net:27017,ac-smszafa-shard-00-02.otfxitj.mongodb.net:27017/?ssl=true&replicaSet=atlas-6hz4wp-shard-0&authSource=admin`;
@@ -29,6 +59,158 @@ export async function connectToMongoDB() {
     console.error("Failed to connect to MongoDB:", err);
     throw err;
   }
+}
+
+// --------------------------------- Cookie & JWT Helper Functions ---------------------------------
+function parseCookies(cookieHeader = "") {
+  const cookies = {};
+  if (!cookieHeader || typeof cookieHeader !== "string") return cookies;
+
+  for (const part of cookieHeader.split(";")) {
+    const eqIndex = part.indexOf("=");
+    if (eqIndex === -1) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const val = part.slice(eqIndex + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
+
+function fromBase64Url(input) {
+  const normalized = String(input || "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  const padding =
+    normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + padding, "base64").toString("utf8");
+}
+
+function toBase64Url(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function verifyJwtToken(token) {
+  if (!token || typeof token !== "string") return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+
+  try {
+    const [encodedHeader, encodedPayload, encodedSignature] = parts;
+    const header = JSON.parse(fromBase64Url(encodedHeader));
+    if (header?.alg !== "HS256" || header?.typ !== "JWT") {
+      return null;
+    }
+
+    const expectedSignature = toBase64Url(
+      createHmac("sha256", jwtSecret)
+        .update(`${encodedHeader}.${encodedPayload}`)
+        .digest()
+    );
+
+    const actualBuf = Buffer.from(encodedSignature);
+    const expectedBuf = Buffer.from(expectedSignature);
+    if (
+      actualBuf.length !== expectedBuf.length ||
+      !timingSafeEqual(actualBuf, expectedBuf)
+    ) {
+      return null;
+    }
+
+    const payload = JSON.parse(fromBase64Url(encodedPayload));
+    const now = Math.floor(Date.now() / 1000);
+    if (typeof payload?.exp === "number" && payload.exp <= now) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRole(role) {
+  if (role === "mentor") return "moderator";
+  if (role === "student" || role === "moderator" || role === "admin") {
+    return role;
+  }
+  return "student";
+}
+
+// টোকেন যাচাই করার মিডলওয়্যার ফাংশন (আগে কুকি থেকে চেক করবে, না থাকলে Authorization Bearer হেডার)
+function verifyToken(req, res, next) {
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[JWT_COOKIE_NAME] || "";
+
+  const authHeader = req.headers.authorization || "";
+  const bearerToken = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+
+  const token = cookieToken || bearerToken;
+
+  if (!token) {
+    return res
+      .status(401)
+      .send({ message: "Unauthorized: Token missing in cookie or header" });
+  }
+
+  const decoded = verifyJwtToken(token);
+  if (!decoded) {
+    return res
+      .status(401)
+      .send({ message: "Unauthorized: Invalid or expired token" });
+  }
+
+  req.user = {
+    id: String(decoded.sub || ""),
+    email: String(decoded.email || "").trim().toLowerCase(),
+    name: String(decoded.name || ""),
+    role: normalizeRole(decoded.role),
+    studentId: String(decoded.studentId || ""),
+  };
+
+  next();
+}
+
+function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).send({ message: "Unauthorized" });
+    }
+    if (!allowedRoles.includes(req.user.role)) {
+      return res
+        .status(403)
+        .send({ message: "Forbidden: Insufficient role permissions" });
+    }
+    next();
+  };
+}
+
+function isOwnerOrStaff(req, doc) {
+  if (!req.user) return false;
+  if (req.user.role === "admin" || req.user.role === "moderator") {
+    return true;
+  }
+  const userEmail = req.user.email;
+  const userStudentId = req.user.studentId;
+  const docEmail = String(doc?.authorEmail || doc?.email || "")
+    .trim()
+    .toLowerCase();
+  const docStudentId = String(doc?.studentId || "").trim();
+
+  if (userEmail && docEmail && userEmail === docEmail) return true;
+  if (userStudentId && docStudentId && userStudentId === docStudentId) return true;
+  return false;
 }
 
 const mongodbConnect = await connectToMongoDB();
@@ -47,20 +229,54 @@ app.get("/", (req, res) => {
   res.send({ message: "API is running" });
 });
 
-// --------------------------------- All User -------------------------------------
-app.get("/users", async (req, res) => {
-  try {
-    const result = await allUserCollection
-      .find({}, { projection: { password: 0 } })
-      .sort({ _id: -1 })
-      .toArray();
-    res.send(result);
-  } catch (err) {
-    console.error("Error fetching users:", err);
-    res.status(500).send({ message: "Failed to fetch users" });
+// --------------------------------- Save / Clear JWT in Cookie ---------------------------------
+app.post("/jwt", (req, res) => {
+  const token = String(req.body?.token || "").trim();
+  const decoded = verifyJwtToken(token);
+
+  if (!decoded) {
+    return res.status(401).send({ message: "Invalid or expired token" });
   }
+
+  res.cookie(JWT_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 15 * 60 * 1000,
+  });
+
+  res.send({ success: true });
 });
 
+app.delete("/jwt", (req, res) => {
+  res.clearCookie(JWT_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+  });
+  res.send({ success: true });
+});
+
+// --------------------------------- All User (Moderator/Admin) -------------------------------------
+app.get(
+  "/users",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const result = await allUserCollection
+        .find({}, { projection: { password: 0 } })
+        .sort({ _id: -1 })
+        .toArray();
+      res.send(result);
+    } catch (err) {
+      console.error("Error fetching users:", err);
+      res.status(500).send({ message: "Failed to fetch users" });
+    }
+  }
+);
 
 // ----------------------------------------------Gallery API-----------------------------------
 app.get("/gallery", async (req, res) => {
@@ -73,76 +289,91 @@ app.get("/gallery", async (req, res) => {
   }
 });
 
-app.post("/gallery", async (req, res) => {
-  try {
-    const data = req.body;
-    if (!data || Object.keys(data).length === 0) {
-      return res.status(400).send({ message: "Gallery data is required" });
+app.post(
+  "/gallery",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const data = req.body;
+      if (!data || Object.keys(data).length === 0) {
+        return res.status(400).send({ message: "Gallery data is required" });
+      }
+      const result = await galleryCollection.insertOne({
+        ...data,
+        createdAt: new Date(),
+      });
+      res.status(201).send(result);
+    } catch (err) {
+      console.error("Error adding gallery item:", err);
+      res.status(500).send({ message: "Failed to add gallery item" });
     }
-    const result = await galleryCollection.insertOne({
-      ...data,
-      createdAt: new Date(),
-    });
-    res.status(201).send(result);
-  } catch (err) {
-    console.error("Error adding gallery item:", err);
-    res.status(500).send({ message: "Failed to add gallery item" });
   }
-});
+);
 
-app.put("/gallery/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.put(
+  "/gallery/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid gallery ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid gallery ID" });
+      }
+
+      // Never allow the client to overwrite _id
+      const { _id, ...updates } = req.body ?? {};
+
+      const result = await galleryCollection.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: updates },
+        { returnDocument: "after" }
+      );
+
+      if (!result) {
+        return res.status(404).send({ message: "Gallery item not found" });
+      }
+
+      res.send(result);
+    } catch (err) {
+      console.error("Error updating gallery item:", err);
+      res.status(500).send({ message: "Failed to update gallery item" });
     }
-
-    // Never allow the client to overwrite _id
-    const { _id, ...updates } = req.body ?? {};
-
-    const result = await galleryCollection.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: updates },
-      { returnDocument: "after" }
-    );
-
-    if (!result) {
-      return res.status(404).send({ message: "Gallery item not found" });
-    }
-
-    res.send(result);
-  } catch (err) {
-    console.error("Error updating gallery item:", err);
-    res.status(500).send({ message: "Failed to update gallery item" });
   }
-});
+);
 
-app.delete("/gallery/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.delete(
+  "/gallery/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid gallery ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid gallery ID" });
+      }
+
+      const result = await galleryCollection.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({ message: "Gallery item not found" });
+      }
+
+      res.send({
+        deletedCount: result.deletedCount,
+        acknowledged: result.acknowledged,
+      });
+    } catch (err) {
+      console.error("Error deleting gallery item:", err);
+      res.status(500).send({ message: "Failed to delete gallery item" });
     }
-
-    const result = await galleryCollection.deleteOne({
-      _id: new ObjectId(id),
-    });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Gallery item not found" });
-    }
-
-    res.send({
-      deletedCount: result.deletedCount,
-      acknowledged: result.acknowledged,
-    });
-  } catch (err) {
-    console.error("Error deleting gallery item:", err);
-    res.status(500).send({ message: "Failed to delete gallery item" });
   }
-});
+);
 
 // -----------------------------------Projects API-----------------------------------
 app.get("/projects", async (req, res) => {
@@ -155,7 +386,7 @@ app.get("/projects", async (req, res) => {
   }
 });
 
-app.post("/projects", async (req, res) => {
+app.post("/projects", verifyToken, async (req, res) => {
   try {
     const data = req.body;
     if (!data || Object.keys(data).length === 0) {
@@ -163,6 +394,8 @@ app.post("/projects", async (req, res) => {
     }
     const result = await projectCollection.insertOne({
       ...data,
+      authorEmail: req.user.email || data.authorEmail || "",
+      studentId: data.studentId || req.user.studentId || "",
       createdAt: new Date(),
     });
     res.status(201).send(result);
@@ -172,12 +405,23 @@ app.post("/projects", async (req, res) => {
   }
 });
 
-app.put("/projects/:id", async (req, res) => {
+app.put("/projects/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).send({ message: "Invalid project ID" });
+    }
+
+    const existing = await projectCollection.findOne({ _id: new ObjectId(id) });
+    if (!existing) {
+      return res.status(404).send({ message: "Project not found" });
+    }
+
+    if (!isOwnerOrStaff(req, existing)) {
+      return res
+        .status(403)
+        .send({ message: "Forbidden: You can only edit your own project" });
     }
 
     // Never allow the client to overwrite _id
@@ -189,10 +433,6 @@ app.put("/projects/:id", async (req, res) => {
       { returnDocument: "after" }
     );
 
-    if (!result) {
-      return res.status(404).send({ message: "Project not found" });
-    }
-
     res.send(result);
   } catch (err) {
     console.error("Error updating project:", err);
@@ -200,7 +440,7 @@ app.put("/projects/:id", async (req, res) => {
   }
 });
 
-app.delete("/projects/:id", async (req, res) => {
+app.delete("/projects/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -208,13 +448,20 @@ app.delete("/projects/:id", async (req, res) => {
       return res.status(400).send({ message: "Invalid project ID" });
     }
 
+    const existing = await projectCollection.findOne({ _id: new ObjectId(id) });
+    if (!existing) {
+      return res.status(404).send({ message: "Project not found" });
+    }
+
+    if (!isOwnerOrStaff(req, existing)) {
+      return res
+        .status(403)
+        .send({ message: "Forbidden: You can only delete your own project" });
+    }
+
     const result = await projectCollection.deleteOne({
       _id: new ObjectId(id),
     });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Project not found" });
-    }
 
     res.send({
       deletedCount: result.deletedCount,
@@ -226,38 +473,43 @@ app.delete("/projects/:id", async (req, res) => {
   }
 });
 
-// --------------------------------- Update User Role ---------------------------------
-const ALLOWED_USER_ROLES = new Set(["student", "mentor", "admin"]);
+// --------------------------------- Update User Role (Admin Only) ---------------------------------
+const ALLOWED_USER_ROLES = new Set(["student", "moderator", "admin"]);
 
-app.put("/users/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.put(
+  "/users/:id",
+  verifyToken,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid user ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid user ID" });
+      }
+
+      const { role } = req.body ?? {};
+      if (!ALLOWED_USER_ROLES.has(role)) {
+        return res.status(400).send({ message: "Invalid role" });
+      }
+
+      const result = await allUserCollection.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: { role, updatedAt: new Date() } },
+        { returnDocument: "after", projection: { password: 0 } }
+      );
+
+      if (!result) {
+        return res.status(404).send({ message: "User not found" });
+      }
+
+      res.send(result);
+    } catch (err) {
+      console.error("Error updating user role:", err);
+      res.status(500).send({ message: "Failed to update user role" });
     }
-
-    const { role } = req.body ?? {};
-    if (!ALLOWED_USER_ROLES.has(role)) {
-      return res.status(400).send({ message: "Invalid role" });
-    }
-
-    const result = await allUserCollection.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: { role, updatedAt: new Date() } },
-      { returnDocument: "after", projection: { password: 0 } }
-    );
-
-    if (!result) {
-      return res.status(404).send({ message: "User not found" });
-    }
-
-    res.send(result);
-  } catch (err) {
-    console.error("Error updating user role:", err);
-    res.status(500).send({ message: "Failed to update user role" });
   }
-});
+);
 
 // --------------------------------- Course API -----------------------------------
 app.get("/courses", async (req, res) => {
@@ -377,92 +629,128 @@ async function adjustCourseSeats(courseId, delta) {
 }
 
 // --------------------------------- Add Course -----------------------------------
-app.post("/courses", async (req, res) => {
-  try {
-    const data = { ...(req.body ?? {}) };
-    if (data.seatsLeft !== undefined && data.seatsLeft !== null && data.seatsLeft !== "") {
-      const parsedSeats = Number(data.seatsLeft);
-      if (Number.isFinite(parsedSeats)) {
-        data.seatsLeft = Math.max(0, parsedSeats);
+app.post(
+  "/courses",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const data = { ...(req.body ?? {}) };
+      if (
+        data.seatsLeft !== undefined &&
+        data.seatsLeft !== null &&
+        data.seatsLeft !== ""
+      ) {
+        const parsedSeats = Number(data.seatsLeft);
+        if (Number.isFinite(parsedSeats)) {
+          data.seatsLeft = Math.max(0, parsedSeats);
+        }
       }
+      const result = await courseCollection.insertOne(data);
+      res.status(201).send(result);
+    } catch (err) {
+      console.error("Error adding course:", err);
+      res.status(500).send({ message: "Failed to add course" });
     }
-    const result = await courseCollection.insertOne(data);
-    res.status(201).send(result);
-  } catch (err) {
-    console.error("Error adding course:", err);
-    res.status(500).send({ message: "Failed to add course" });
   }
-});
+);
 
 // --------------------------------- Update Course by ID ---------------------------------
-app.put("/courses/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.put(
+  "/courses/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid course ID" });
-    }
-
-    // Never allow the client to overwrite _id
-    const { _id, ...updates } = req.body ?? {};
-    if (
-      updates.seatsLeft !== undefined &&
-      updates.seatsLeft !== null &&
-      updates.seatsLeft !== ""
-    ) {
-      const parsedSeats = Number(updates.seatsLeft);
-      if (Number.isFinite(parsedSeats)) {
-        updates.seatsLeft = Math.max(0, parsedSeats);
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid course ID" });
       }
+
+      // Never allow the client to overwrite _id
+      const { _id, ...updates } = req.body ?? {};
+      if (
+        updates.seatsLeft !== undefined &&
+        updates.seatsLeft !== null &&
+        updates.seatsLeft !== ""
+      ) {
+        const parsedSeats = Number(updates.seatsLeft);
+        if (Number.isFinite(parsedSeats)) {
+          updates.seatsLeft = Math.max(0, parsedSeats);
+        }
+      }
+
+      const result = await courseCollection.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: updates },
+        { returnDocument: "after" }
+      );
+
+      if (!result) {
+        return res.status(404).send({ message: "Course not found" });
+      }
+
+      res.send(result);
+    } catch (err) {
+      console.error("Error updating course:", err);
+      res.status(500).send({ message: "Failed to update course" });
     }
-
-    const result = await courseCollection.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: updates },
-      { returnDocument: "after" }
-    );
-
-    if (!result) {
-      return res.status(404).send({ message: "Course not found" });
-    }
-
-    res.send(result);
-  } catch (err) {
-    console.error("Error updating course:", err);
-    res.status(500).send({ message: "Failed to update course" });
   }
-});
+);
 
 // -------------------------- Delete Course by ID ---------------------------------
-app.delete("/courses/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.delete(
+  "/courses/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid course ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid course ID" });
+      }
+
+      const query = { _id: new ObjectId(id) };
+      const result = await courseCollection.deleteOne(query);
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({ message: "Course not found" });
+      }
+
+      res.send({
+        deletedCount: result.deletedCount,
+        acknowledged: result.acknowledged,
+      });
+    } catch (err) {
+      console.error("Error deleting course:", err);
+      res.status(500).send({ message: "Failed to delete course" });
     }
-
-    const query = { _id: new ObjectId(id) };
-    const result = await courseCollection.deleteOne(query);
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Course not found" });
-    }
-
-    res.send({
-      deletedCount: result.deletedCount,
-      acknowledged: result.acknowledged,
-    });
-  } catch (err) {
-    console.error("Error deleting course:", err);
-    res.status(500).send({ message: "Failed to delete course" });
   }
-});
+);
 
 // -------------------------- Course Applications ---------------------------------
-app.get("/course-application", async (req, res) => {
+function buildStudentIdentityFilter(user) {
+  const filters = [];
+  if (user?.email) {
+    filters.push({ email: user.email });
+  }
+  if (user?.studentId) {
+    filters.push({ studentId: user.studentId });
+  }
+  if (filters.length === 0) return { _id: null };
+  return filters.length === 1 ? filters[0] : { $or: filters };
+}
+
+app.get("/course-application", verifyToken, async (req, res) => {
   try {
-    const applications = await courseApplication.find().toArray();
+    const query =
+      req.user.role === "admin" || req.user.role === "moderator"
+        ? {}
+        : buildStudentIdentityFilter(req.user);
+
+    const applications = await courseApplication.find(query).toArray();
     res.send(applications);
   } catch (err) {
     console.error("Error fetching course applications:", err);
@@ -470,10 +758,15 @@ app.get("/course-application", async (req, res) => {
   }
 });
 
-app.post("/course-application", async (req, res) => {
+app.post("/course-application", verifyToken, async (req, res) => {
   try {
-    const data = req.body;
+    const data = req.body ?? {};
     const courseId = extractCourseId(data?.courseId);
+    const finalEmail =
+      req.user.email || String(data?.email || "").trim().toLowerCase();
+    const finalStudentId = String(
+      data?.studentId || req.user.studentId || ""
+    ).trim();
 
     if (ObjectId.isValid(courseId)) {
       const course = await courseCollection.findOne({ _id: new ObjectId(courseId) });
@@ -489,8 +782,27 @@ app.post("/course-application", async (req, res) => {
       }
     }
 
+    const identityFilter = buildStudentIdentityFilter({
+      email: finalEmail,
+      studentId: finalStudentId,
+    });
+    const dupQuery = { $and: [{ courseId }, identityFilter] };
+    const [existingApp, existingEnrolled] = await Promise.all([
+      courseApplication.findOne(dupQuery, { projection: { _id: 1 } }),
+      selectedStudent.findOne(dupQuery, { projection: { _id: 1 } }),
+    ]);
+
+    if (existingApp || existingEnrolled) {
+      return res
+        .status(409)
+        .send({ message: "You have already applied for this course." });
+    }
+
     const applicationDoc = {
       ...data,
+      courseId,
+      email: finalEmail,
+      studentId: finalStudentId,
       status: data?.status || "pending",
       appliedAt: new Date(),
     };
@@ -502,39 +814,48 @@ app.post("/course-application", async (req, res) => {
   }
 });
 
-
 // ------------------------- Delete Course Application -------------------------
-app.delete("/course-application/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.delete(
+  "/course-application/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid application ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid application ID" });
+      }
+
+      const result = await courseApplication.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({ message: "Application not found" });
+      }
+
+      res.send({
+        deletedCount: result.deletedCount,
+        acknowledged: result.acknowledged,
+      });
+    } catch (err) {
+      console.error("Error deleting application:", err);
+      res.status(500).send({ message: "Failed to delete application" });
     }
-
-    const result = await courseApplication.deleteOne({
-      _id: new ObjectId(id),
-    });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Application not found" });
-    }
-
-    res.send({
-      deletedCount: result.deletedCount,
-      acknowledged: result.acknowledged,
-    });
-  } catch (err) {
-    console.error("Error deleting application:", err);
-    res.status(500).send({ message: "Failed to delete application" });
   }
-});
+);
 
 // -------------------------- Selected Students (Approved) --------------------------
-app.get("/selected-students", async (req, res) => {
+app.get("/selected-students", verifyToken, async (req, res) => {
   try {
+    const query =
+      req.user.role === "admin" || req.user.role === "moderator"
+        ? {}
+        : buildStudentIdentityFilter(req.user);
+
     const students = await selectedStudent
-      .find()
+      .find(query)
       .sort({ selectedAt: -1 })
       .toArray();
     res.send(students);
@@ -544,107 +865,122 @@ app.get("/selected-students", async (req, res) => {
   }
 });
 
-app.get("/selected-students/course/:courseId", async (req, res) => {
-  try {
-    const { courseId } = req.params;
-    const filters = [{ courseId }];
-    if (ObjectId.isValid(courseId)) {
-      filters.push({ courseId: new ObjectId(courseId) });
-    }
-
-    const students = await selectedStudent
-      .find(filters.length > 1 ? { $or: filters } : filters[0])
-      .sort({ selectedAt: -1 })
-      .toArray();
-
-    res.send(students);
-  } catch (err) {
-    console.error("Error fetching course enrolled students:", err);
-    res.status(500).send({ message: "Failed to fetch enrolled students" });
-  }
-});
-
-app.post("/selected-students", async (req, res) => {
-  let seatDecrementedForCourseId = null;
-
-  try {
-    const data = req.body;
-
-    if (!data || Object.keys(data).length === 0) {
-      return res.status(400).send({ message: "Student data is required" });
-    }
-
-    const { _id, ...studentData } = data;
-    const courseId = extractCourseId(studentData.courseId);
-
-    let seatUpdate = { found: false, outOfSeats: false, seatsLeft: null };
-    if (courseId) {
-      seatUpdate = await adjustCourseSeats(courseId, -1);
-      if (seatUpdate.outOfSeats) {
-        return res
-          .status(400)
-          .send({ message: "No seats left for this course" });
+app.get(
+  "/selected-students/course/:courseId",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { courseId } = req.params;
+      const filters = [{ courseId }];
+      if (ObjectId.isValid(courseId)) {
+        filters.push({ courseId: new ObjectId(courseId) });
       }
-      if (seatUpdate.found && seatUpdate.seatsLeft !== null) {
-        seatDecrementedForCourseId = courseId;
-      }
+
+      const students = await selectedStudent
+        .find(filters.length > 1 ? { $or: filters } : filters[0])
+        .sort({ selectedAt: -1 })
+        .toArray();
+
+      res.send(students);
+    } catch (err) {
+      console.error("Error fetching course enrolled students:", err);
+      res.status(500).send({ message: "Failed to fetch enrolled students" });
     }
-
-    const approvedDoc = {
-      ...studentData,
-      originalApplicationId: studentData.originalApplicationId || _id || null,
-      status: "approved",
-      selectedAt: new Date(),
-    };
-
-    const result = await selectedStudent.insertOne(approvedDoc);
-
-    res.status(201).send({
-      insertedId: result.insertedId,
-      acknowledged: result.acknowledged,
-      seatsLeft: seatUpdate.seatsLeft,
-    });
-  } catch (err) {
-    if (seatDecrementedForCourseId) {
-      try {
-        await adjustCourseSeats(seatDecrementedForCourseId, 1);
-      } catch (rollbackErr) {
-        console.error("Failed to rollback course seat count:", rollbackErr);
-      }
-    }
-    console.error("Error saving selected student:", err);
-    res.status(500).send({ message: "Failed to save selected student" });
   }
-});
+);
 
-app.delete("/selected-students/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.post(
+  "/selected-students",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    let seatDecrementedForCourseId = null;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid selected student ID" });
+    try {
+      const data = req.body;
+
+      if (!data || Object.keys(data).length === 0) {
+        return res.status(400).send({ message: "Student data is required" });
+      }
+
+      const { _id, ...studentData } = data;
+      const courseId = extractCourseId(studentData.courseId);
+
+      let seatUpdate = { found: false, outOfSeats: false, seatsLeft: null };
+      if (courseId) {
+        seatUpdate = await adjustCourseSeats(courseId, -1);
+        if (seatUpdate.outOfSeats) {
+          return res
+            .status(400)
+            .send({ message: "No seats left for this course" });
+        }
+        if (seatUpdate.found && seatUpdate.seatsLeft !== null) {
+          seatDecrementedForCourseId = courseId;
+        }
+      }
+
+      const approvedDoc = {
+        ...studentData,
+        originalApplicationId: studentData.originalApplicationId || _id || null,
+        status: "approved",
+        selectedAt: new Date(),
+      };
+
+      const result = await selectedStudent.insertOne(approvedDoc);
+
+      res.status(201).send({
+        insertedId: result.insertedId,
+        acknowledged: result.acknowledged,
+        seatsLeft: seatUpdate.seatsLeft,
+      });
+    } catch (err) {
+      if (seatDecrementedForCourseId) {
+        try {
+          await adjustCourseSeats(seatDecrementedForCourseId, 1);
+        } catch (rollbackErr) {
+          console.error("Failed to rollback course seat count:", rollbackErr);
+        }
+      }
+      console.error("Error saving selected student:", err);
+      res.status(500).send({ message: "Failed to save selected student" });
     }
-
-    const deletedStudent = await selectedStudent.findOneAndDelete({
-      _id: new ObjectId(id),
-    });
-
-    if (!deletedStudent) {
-      return res.status(404).send({ message: "Enrolled student not found" });
-    }
-
-    const seatUpdate = await adjustCourseSeats(deletedStudent.courseId, 1);
-
-    res.send({
-      deletedCount: 1,
-      acknowledged: true,
-      seatsLeft: seatUpdate.seatsLeft,
-    });
-  } catch (err) {
-    console.error("Error deleting selected student:", err);
-    res.status(500).send({ message: "Failed to remove enrolled student" });
   }
-});
+);
+
+app.delete(
+  "/selected-students/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid selected student ID" });
+      }
+
+      const deletedStudent = await selectedStudent.findOneAndDelete({
+        _id: new ObjectId(id),
+      });
+
+      if (!deletedStudent) {
+        return res.status(404).send({ message: "Enrolled student not found" });
+      }
+
+      const seatUpdate = await adjustCourseSeats(deletedStudent.courseId, 1);
+
+      res.send({
+        deletedCount: 1,
+        acknowledged: true,
+        seatsLeft: seatUpdate.seatsLeft,
+      });
+    } catch (err) {
+      console.error("Error deleting selected student:", err);
+      res.status(500).send({ message: "Failed to remove enrolled student" });
+    }
+  }
+);
 
 // -------------------------- Completed Courses -----------------------------------
 app.get("/completed-courses", async (req, res) => {
@@ -660,34 +996,38 @@ app.get("/completed-courses", async (req, res) => {
   }
 });
 
+app.post(
+  "/completed-courses",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const course = req.body;
 
-app.post("/completed-courses", async (req, res) => {
-  try {
-    const course = req.body;
+      if (!course || Object.keys(course).length === 0) {
+        return res.status(400).send({ message: "Course data is required" });
+      }
 
-    if (!course || Object.keys(course).length === 0) {
-      return res.status(400).send({ message: "Course data is required" });
+      const { _id, ...courseData } = course;
+      const completedDoc = {
+        ...courseData,
+        originalCourseId: courseData.originalCourseId || _id || null,
+        status: "completed",
+        completedAt: new Date(),
+      };
+
+      const result = await completedCourseCollection.insertOne(completedDoc);
+
+      res.status(201).send({
+        insertedId: result.insertedId,
+        acknowledged: result.acknowledged,
+      });
+    } catch (err) {
+      console.error("Error adding completed course:", err);
+      res.status(500).send({ message: "Failed to add completed course" });
     }
-
-    const { _id, ...courseData } = course;
-    const completedDoc = {
-      ...courseData,
-      originalCourseId: courseData.originalCourseId || _id || null,
-      status: "completed",
-      completedAt: new Date(),
-    };
-
-    const result = await completedCourseCollection.insertOne(completedDoc);
-
-    res.status(201).send({
-      insertedId: result.insertedId,
-      acknowledged: result.acknowledged,
-    });
-  } catch (err) {
-    console.error("Error adding completed course:", err);
-    res.status(500).send({ message: "Failed to add completed course" });
   }
-});
+);
 
 // --------------------------------------Get Events Data--------------------------------------
 app.get("/events", async (req, res) => {
@@ -701,74 +1041,89 @@ app.get("/events", async (req, res) => {
 });
 
 // --------------------------------------Add Event--------------------------------------
-app.post("/events", async (req, res) => {
-  try {
-    const data = req.body;
-    const result = await eventsCollection.insertOne(data);
-    res.status(201).send(result);
-  } catch (err) {
-    console.error("Error adding event:", err);
-    res.status(500).send({ message: "Failed to add event" });
+app.post(
+  "/events",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const data = req.body;
+      const result = await eventsCollection.insertOne(data);
+      res.status(201).send(result);
+    } catch (err) {
+      console.error("Error adding event:", err);
+      res.status(500).send({ message: "Failed to add event" });
+    }
   }
-});
+);
 
 // --------------------------------------Update Event by ID--------------------------------------
-app.put("/events/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.put(
+  "/events/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid event ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid event ID" });
+      }
+
+      // Never allow the client to overwrite _id
+      const { _id, ...updates } = req.body;
+
+      const result = await eventsCollection.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: updates },
+        { returnDocument: "after" }
+      );
+
+      if (!result) {
+        return res.status(404).send({ message: "Event not found" });
+      }
+
+      res.send(result);
+    } catch (err) {
+      console.error("Error updating event:", err);
+      res.status(500).send({ message: "Failed to update event" });
     }
-
-    // Never allow the client to overwrite _id
-    const { _id, ...updates } = req.body;
-
-    const result = await eventsCollection.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: updates },
-      { returnDocument: "after" }
-    );
-
-    if (!result) {
-      return res.status(404).send({ message: "Event not found" });
-    }
-
-    res.send(result);
-  } catch (err) {
-    console.error("Error updating event:", err);
-    res.status(500).send({ message: "Failed to update event" });
   }
-});
+);
 
 // --------------------------------------Delete Event by ID--------------------------------------
-app.delete("/events/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+app.delete(
+  "/events/:id",
+  verifyToken,
+  requireRole("moderator", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid event ID" });
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid event ID" });
+      }
+
+      const query = { _id: new ObjectId(id) };
+      const result = await eventsCollection.deleteOne(query);
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({ message: "Event not found" });
+      }
+
+      res.send({
+        deletedCount: result.deletedCount,
+        acknowledged: result.acknowledged,
+      });
+    } catch (err) {
+      console.error("Error deleting event:", err);
+      res.status(500).send({ message: "Failed to delete event" });
     }
-
-    const query = { _id: new ObjectId(id) };
-    const result = await eventsCollection.deleteOne(query);
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Event not found" });
-    }
-
-    res.send({
-      deletedCount: result.deletedCount,
-      acknowledged: result.acknowledged,
-    });
-  } catch (err) {
-    console.error("Error deleting event:", err);
-    res.status(500).send({ message: "Failed to delete event" });
   }
-});
+);
 
 // -----------------------------------Assignments API-----------------------------------
-app.get("/assignments", async (req, res) => {
+app.get("/assignments", verifyToken, async (req, res) => {
   try {
     const { courseId, studentId, email, status, type } = req.query ?? {};
     const filter = {};
@@ -776,6 +1131,9 @@ app.get("/assignments", async (req, res) => {
     if (courseId) filter.courseId = String(courseId);
     if (studentId) filter.studentId = String(studentId);
     if (email) filter.email = String(email).trim().toLowerCase();
+    if (req.user.role === "student") {
+      filter.email = req.user.email;
+    }
     if (status) filter.status = String(status);
     if (type) filter.type = String(type);
 
@@ -790,7 +1148,7 @@ app.get("/assignments", async (req, res) => {
   }
 });
 
-app.post("/assignments", async (req, res) => {
+app.post("/assignments", verifyToken, async (req, res) => {
   try {
     const data = req.body;
     if (!data || Object.keys(data).length === 0) {
@@ -799,7 +1157,10 @@ app.post("/assignments", async (req, res) => {
 
     const assignmentDoc = {
       ...data,
-      ...(data.email ? { email: String(data.email).trim().toLowerCase() } : {}),
+      email:
+        req.user.email ||
+        (data.email ? String(data.email).trim().toLowerCase() : ""),
+      studentId: data.studentId || req.user.studentId || "",
       status: data.status || "pending",
       createdAt: new Date(),
     };
@@ -812,12 +1173,22 @@ app.post("/assignments", async (req, res) => {
   }
 });
 
-app.put("/assignments/:id", async (req, res) => {
+app.put("/assignments/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).send({ message: "Invalid assignment ID" });
+    }
+
+    const existing = await assignmentCollection.findOne({
+      _id: new ObjectId(id),
+    });
+    if (!existing) {
+      return res.status(404).send({ message: "Assignment not found" });
+    }
+    if (!isOwnerOrStaff(req, existing)) {
+      return res.status(403).send({ message: "Forbidden" });
     }
 
     const { _id, ...updates } = req.body ?? {};
@@ -831,10 +1202,6 @@ app.put("/assignments/:id", async (req, res) => {
       { returnDocument: "after" }
     );
 
-    if (!result) {
-      return res.status(404).send({ message: "Assignment not found" });
-    }
-
     res.send(result);
   } catch (err) {
     console.error("Error updating assignment:", err);
@@ -842,7 +1209,7 @@ app.put("/assignments/:id", async (req, res) => {
   }
 });
 
-app.delete("/assignments/:id", async (req, res) => {
+app.delete("/assignments/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -850,13 +1217,19 @@ app.delete("/assignments/:id", async (req, res) => {
       return res.status(400).send({ message: "Invalid assignment ID" });
     }
 
+    const existing = await assignmentCollection.findOne({
+      _id: new ObjectId(id),
+    });
+    if (!existing) {
+      return res.status(404).send({ message: "Assignment not found" });
+    }
+    if (!isOwnerOrStaff(req, existing)) {
+      return res.status(403).send({ message: "Forbidden" });
+    }
+
     const result = await assignmentCollection.deleteOne({
       _id: new ObjectId(id),
     });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Assignment not found" });
-    }
 
     res.send({
       deletedCount: result.deletedCount,
