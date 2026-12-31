@@ -9,10 +9,18 @@ const app = express();
 const isProduction =
   process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 
-const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+const envAllowedOrigins = (process.env.CLIENT_URL || "")
   .split(",")
   .map((item) => item.trim().replace(/\/+$/, ""))
   .filter(Boolean);
+
+const allowedOrigins = Array.from(
+  new Set([
+    "http://localhost:3000",
+    "https://club-management-topaz.vercel.app",
+    ...envAllowedOrigins,
+  ])
+);
 
 app.use(
   cors({
@@ -26,7 +34,7 @@ app.use(
       ) {
         return callback(null, true);
       }
-      return callback(new Error("Not allowed by CORS"));
+      return callback(null, false);
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
