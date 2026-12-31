@@ -1032,7 +1032,7 @@ app.post(
 // --------------------------------------Get Events Data--------------------------------------
 app.get("/events", async (req, res) => {
   try {
-    const events = await eventsCollection.find().toArray();
+    const events = await eventsCollection.find().sort({ _id: -1 }).toArray();
     res.send(events);
   } catch (err) {
     console.error("Error fetching events:", err);
@@ -1047,7 +1047,7 @@ app.post(
   requireRole("moderator", "admin"),
   async (req, res) => {
     try {
-      const data = req.body;
+      const data = { ...(req.body ?? {}), createdAt: new Date() };
       const result = await eventsCollection.insertOne(data);
       res.status(201).send(result);
     } catch (err) {
@@ -1244,3 +1244,5 @@ app.delete("/assignments/:id", verifyToken, async (req, res) => {
 app.listen(port, () => {
   console.log(`Server is running on ${port}`);
 });
+
+export default app
