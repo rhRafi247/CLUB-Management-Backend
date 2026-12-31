@@ -6,26 +6,31 @@ import "dotenv/config";
 
 const port = process.env.PORT || 5000;
 const app = express();
+const isProduction =
+  process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 
 const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
   .split(",")
-  .map((item) => item.trim())
+  .map((item) => item.trim().replace(/\/+$/, ""))
   .filter(Boolean);
 
 app.use(
   cors({
     origin(origin, callback) {
+      const normalizedOrigin = origin ? origin.replace(/\/+$/, "") : "";
       if (
-        !origin ||
-        allowedOrigins.includes(origin) ||
-        origin.startsWith("http://localhost:") ||
-        origin.startsWith("http://127.0.0.1:")
+        !normalizedOrigin ||
+        allowedOrigins.includes(normalizedOrigin) ||
+        normalizedOrigin.startsWith("http://localhost:") ||
+        normalizedOrigin.startsWith("http://127.0.0.1:")
       ) {
         return callback(null, true);
       }
       return callback(new Error("Not allowed by CORS"));
     },
     credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
@@ -37,28 +42,78 @@ const jwtSecret = process.env.JWT_SECRET || process.env.BETTER_AUTH_SECRET;
 const JWT_COOKIE_NAME = "ict_jwt_token";
 
 if (!dbUser || !dbPass) {
-  throw new Error("DB_USER or DB_PASS is missing in environment variables");
-}
-
-if (!jwtSecret) {
-  throw new Error(
-    "JWT_SECRET (matching BETTER_AUTH_SECRET in client/.env) is missing in environment variables"
+  console.warn(
+    "Warning: DB_USER or DB_PASS is missing in environment variables"
   );
 }
 
-const uri = `mongodb://${dbUser}:${dbPass}@ac-smszafa-shard-00-00.otfxitj.mongodb.net:27017,ac-smszafa-shard-00-01.otfxitj.mongodb.net:27017,ac-smszafa-shard-00-02.otfxitj.mongodb.net:27017/?ssl=true&replicaSet=atlas-6hz4wp-shard-0&authSource=admin`;
+if (!jwtSecret) {
+  console.warn(
+    "Warning: JWT_SECRET (matching BETTER_AUTH_SECRET in client/.env) is missing in environment variables"
+  );
+}
 
-const client = new MongoClient(uri);
+const mongoCache =
+  globalThis.__ictMongoCache ||
+  (globalThis.__ictMongoCache = { client: null, promise: null });
+
+let courseCollection;
+let allUserCollection;
+let courseApplication;
+let completedCourseCollection;
+let selectedStudent;
+let eventsCollection;
+let projectCollection;
+let galleryCollection;
+let assignmentCollection;
+
+function bindCollections(connectedClient) {
+  const db = connectedClient.db("ict-management");
+  courseCollection = db.collection("courses");
+  allUserCollection = db.collection("user");
+  courseApplication = db.collection("courseApplication");
+  completedCourseCollection = db.collection("completedCourse");
+  selectedStudent = db.collection("selectedStudent");
+  eventsCollection = db.collection("events");
+  projectCollection = db.collection("projects");
+  galleryCollection = db.collection("gallery");
+  assignmentCollection = db.collection("assignments");
+}
 
 export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.error("Failed to connect to MongoDB:", err);
-    throw err;
+  if (!dbUser || !dbPass) {
+    throw new Error("DB_USER or DB_PASS is missing in environment variables");
   }
+
+  if (mongoCache.client && courseCollection) {
+    return mongoCache.client;
+  }
+
+  if (!mongoCache.promise) {
+    const uri = `mongodb://${dbUser}:${dbPass}@ac-smszafa-shard-00-00.otfxitj.mongodb.net:27017,ac-smszafa-shard-00-01.otfxitj.mongodb.net:27017,ac-smszafa-shard-00-02.otfxitj.mongodb.net:27017/?ssl=true&replicaSet=atlas-6hz4wp-shard-0&authSource=admin`;
+    const client = new MongoClient(uri, { maxPoolSize: 10 });
+
+    mongoCache.promise = client
+      .connect()
+      .then((connectedClient) => {
+        mongoCache.client = connectedClient;
+        bindCollections(connectedClient);
+        console.log("You successfully connected to MongoDB!");
+        return connectedClient;
+      })
+      .catch((err) => {
+        mongoCache.promise = null;
+        mongoCache.client = null;
+        console.error("Failed to connect to MongoDB:", err);
+        throw err;
+      });
+  }
+
+  const connectedClient = await mongoCache.promise;
+  if (!courseCollection) {
+    bindCollections(connectedClient);
+  }
+  return connectedClient;
 }
 
 // --------------------------------- Cookie & JWT Helper Functions ---------------------------------
@@ -99,7 +154,7 @@ function toBase64Url(input) {
 }
 
 function verifyJwtToken(token) {
-  if (!token || typeof token !== "string") return null;
+  if (!jwtSecret || !token || typeof token !== "string") return null;
 
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -148,6 +203,12 @@ function normalizeRole(role) {
 
 // টোকেন যাচাই করার মিডলওয়্যার ফাংশন (আগে কুকি থেকে চেক করবে, না থাকলে Authorization Bearer হেডার)
 function verifyToken(req, res, next) {
+  if (!jwtSecret) {
+    return res
+      .status(500)
+      .send({ message: "Server configuration error: JWT_SECRET is missing" });
+  }
+
   const cookies = parseCookies(req.headers.cookie);
   const cookieToken = cookies[JWT_COOKIE_NAME] || "";
 
@@ -213,24 +274,35 @@ function isOwnerOrStaff(req, doc) {
   return false;
 }
 
-const mongodbConnect = await connectToMongoDB();
-const db = mongodbConnect.db("ict-management");
-const courseCollection = db.collection("courses");
-const allUserCollection = db.collection("user");
-const courseApplication = db.collection("courseApplication");
-const completedCourseCollection = db.collection("completedCourse");
-const selectedStudent = db.collection("selectedStudent");
-const eventsCollection = db.collection("events");
-const projectCollection = db.collection("projects");
-const galleryCollection = db.collection("gallery");
-const assignmentCollection = db.collection("assignments");
-
 app.get("/", (req, res) => {
-  res.send({ message: "API is running" });
+  res.send({
+    message: "API is running",
+    dbConfigured: Boolean(dbUser && dbPass),
+  });
+});
+
+// Ensure MongoDB connection for all data routes (reused across Vercel warm invocations)
+app.use(async (req, res, next) => {
+  if (req.method === "OPTIONS" || req.path === "/jwt") {
+    return next();
+  }
+  try {
+    await connectToMongoDB();
+    next();
+  } catch (err) {
+    console.error("Database connection error:", err);
+    res.status(500).send({ message: "Database connection failed" });
+  }
 });
 
 // --------------------------------- Save / Clear JWT in Cookie ---------------------------------
 app.post("/jwt", (req, res) => {
+  if (!jwtSecret) {
+    return res
+      .status(500)
+      .send({ message: "Server configuration error: JWT_SECRET is missing" });
+  }
+
   const token = String(req.body?.token || "").trim();
   const decoded = verifyJwtToken(token);
 
@@ -240,8 +312,8 @@ app.post("/jwt", (req, res) => {
 
   res.cookie(JWT_COOKIE_NAME, token, {
     httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    sameSite: isProduction ? "none" : "lax",
+    secure: isProduction,
     path: "/",
     maxAge: 15 * 60 * 1000,
   });
@@ -252,8 +324,8 @@ app.post("/jwt", (req, res) => {
 app.delete("/jwt", (req, res) => {
   res.clearCookie(JWT_COOKIE_NAME, {
     httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    sameSite: isProduction ? "none" : "lax",
+    secure: isProduction,
     path: "/",
   });
   res.send({ success: true });
@@ -1241,8 +1313,10 @@ app.delete("/assignments/:id", verifyToken, async (req, res) => {
   }
 });
 
-app.listen(port, () => {
-  console.log(`Server is running on ${port}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(port, () => {
+    console.log(`Server is running on ${port}`);
+  });
+}
 
-export default app
+export default app;
